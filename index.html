@@ -587,10 +587,17 @@
     'g'
   );
 
+  // Feed HTML comes from a third party. DOMParser builds an inert document:
+  // nothing in it runs or loads, unlike innerHTML on an element (even a
+  // detached one), where <img onerror> still fires.
+  function feedHtmlToText(html) {
+    const prepared = (html || '').replace(/<\/(p|li|div|br|h[1-6])>/gi, '$&\n').replace(/<br\s*\/?>/gi, '\n');
+    const doc = new DOMParser().parseFromString(prepared, 'text/html');
+    return (doc.body && doc.body.textContent) || '';
+  }
+
   function extractRefsFromHtml(html) {
-    const tmp = document.createElement('div');
-    tmp.innerHTML = (html || '').replace(/<\/(p|li|div|br|h[1-6])>/gi, '$&\n').replace(/<br\s*\/?>/gi, '\n');
-    const text = tmp.textContent || '';
+    const text = feedHtmlToText(html);
     const found = [];
     const seen = new Set();
     REF_REGEX.lastIndex = 0;
@@ -656,6 +663,58 @@
       out.push({ passageId, label: `${book} ${seg}`.trim() });
     }
     return out;
+  }
+
+  // ---------- Passage HTML sanitizer ----------
+  // API.Bible passage HTML is rendered through an allowlist: only these tags,
+  // only class and data-* attributes. Other elements are unwrapped (their text
+  // is kept); script, style and similar elements are dropped with their contents.
+  const SAFE_TAGS = new Set(['p', 'span', 'sup', 'br', 'em', 'i', 'b', 'strong', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+  const DROP_WITH_CONTENTS = new Set([
+    'script', 'style', 'template', 'noscript', 'iframe', 'frame', 'frameset', 'object', 'embed',
+    'svg', 'math', 'textarea', 'title', 'select', 'option', 'xmp', 'noembed', 'noframes', 'plaintext',
+    'head', 'link', 'meta', 'base', 'canvas', 'video', 'audio',
+  ]);
+  const HTML_NS = 'http://www.w3.org/1999/xhtml';
+
+  function sanitizePassageHtml(html) {
+    const doc = new DOMParser().parseFromString(String(html || ''), 'text/html');
+    const out = document.createDocumentFragment();
+    if (doc.body) for (const child of Array.from(doc.body.childNodes)) copySafeNode(child, out);
+    return out;
+  }
+
+  function copySafeNode(node, parent) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      parent.appendChild(document.createTextNode(node.nodeValue));
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return; // comments, processing instructions
+    const tag = node.localName.toLowerCase();
+    if (node.namespaceURI !== HTML_NS || DROP_WITH_CONTENTS.has(tag)) return;
+    if (!SAFE_TAGS.has(tag)) {
+      for (const child of Array.from(node.childNodes)) copySafeNode(child, parent);
+      return;
+    }
+    const el = document.createElement(tag);
+    for (const attr of Array.from(node.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name === 'class' || /^data-[a-z0-9_.-]+$/.test(name)) {
+        try { el.setAttribute(name, attr.value); } catch (_) { /* skip invalid names */ }
+      }
+    }
+    for (const child of Array.from(node.childNodes)) copySafeNode(child, el);
+    parent.appendChild(el);
+  }
+
+  // Only follow http(s) links from the feed; anything else (javascript:, data:) is ignored.
+  function safeHttpUrl(href) {
+    try {
+      const url = new URL(href, location.href);
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   // ---------- Passage fetch (via api.php) ----------
@@ -744,10 +803,11 @@
     content.innerHTML = '';
 
     if (!refs.length) {
+      const link = safeHttpUrl(item.link);
       renderState({
         title: 'No references found',
         body: "This day's lectionary entry didn't contain a recognizable scripture reference.",
-        action: item.link ? { label: 'Open lectionary page', fn: () => { location.href = item.link; } } : null,
+        action: link ? { label: 'Open lectionary page', fn: () => { location.href = link; } } : null,
       });
       return;
     }
@@ -771,9 +831,7 @@
         try {
           const data = await fetchPassage(s.passageId);
           const html = (data && data.content) || '';
-          const piece = document.createElement('div');
-          piece.innerHTML = html;
-          while (piece.firstChild) bodyEl.appendChild(piece.firstChild);
+          bodyEl.appendChild(sanitizePassageHtml(html));
         } catch (err) {
           const e = document.createElement('p');
           e.style.color = 'var(--ink-faint)';
